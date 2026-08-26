@@ -1,0 +1,5 @@
+torch>=1.9
+timm==0.4.12
+numpy
+scikit-learn
+optuna>=3.0.0
