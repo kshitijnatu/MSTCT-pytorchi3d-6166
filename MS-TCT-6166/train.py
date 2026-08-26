@@ -161,7 +161,7 @@ def eval_model(model, dataloader, baseline=False):
     results = {}
     for data in dataloader:
         other = data[3]
-        outputs, loss, probs, _ = run_network(model, data, 0, baseline)
+        outputs, loss, probs, _ = run_network(model, data, 0, baseline=baseline)
         fps = outputs.size()[1] / other[1][0]
 
         results[other[0][0]] = (outputs.data.cpu().numpy()[0], probs.data.cpu().numpy()[0], data[2].numpy()[0], fps)

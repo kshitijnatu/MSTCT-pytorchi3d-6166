@@ -128,12 +128,18 @@ def create_objective(args):
         if not os.path.exists(best_pkl):
             raise FileNotFoundError(f'missing best.pkl for trial {trial.number}')
 
+        best_model = summary.get('best_model_path')
+        if not best_model or not os.path.exists(best_model):
+            fallback_model = trial_dir / 'save_model' / 'best.pt'
+            best_model = str(fallback_model) if fallback_model.exists() else None
+
         metrics = evaluate_pkl(best_pkl, gt_file=args.gt_file, verbose=False)
         metrics_path = trial_dir / 'eval_metrics.json'
         with open(metrics_path, 'w', encoding='utf-8') as f:
             json.dump(metrics, f, indent=2)
 
         trial.set_user_attr('best_pkl_path', metrics['pkl_path'])
+        trial.set_user_attr('best_model_path', best_model)
         trial.set_user_attr('frame_map', metrics['frame_map'])
         trial.set_user_attr('sampled_frame_map', metrics['sampled_frame_map'])
         trial.set_user_attr('training_best_val_map', summary.get('best_val_map'))
@@ -146,10 +152,12 @@ def create_objective(args):
 
 
 def save_best_trial(study, output_root, metric_name):
-    if study.best_trial is None:
+    try:
+        best = study.best_trial
+    except ValueError:
+        # Optuna raises ValueError when no trial completed successfully
+        print('No completed trials (all failed?); nothing to save. Check trial train.log files.')
         return None
-
-    best = study.best_trial
     result = {
         'metric': metric_name,
         'best_value': best.value,
@@ -157,6 +165,7 @@ def save_best_trial(study, output_root, metric_name):
         'best_trial_number': best.number,
         'best_trial_dir': best.user_attrs.get('trial_dir'),
         'best_pkl_path': best.user_attrs.get('best_pkl_path'),
+        'best_model_path': best.user_attrs.get('best_model_path'),
     }
     result_path = Path(output_root) / 'best_trial.json'
     with open(result_path, 'w', encoding='utf-8') as f:
@@ -166,10 +175,15 @@ def save_best_trial(study, output_root, metric_name):
     if best_pkl and os.path.exists(best_pkl):
         shutil.copy2(best_pkl, Path(output_root) / 'best.pkl')
 
+    best_model = best.user_attrs.get('best_model_path')
+    if best_model and os.path.exists(best_model):
+        shutil.copy2(best_model, Path(output_root) / 'best.pt')
+
     print('Best trial:', best.number)
     print('Best value:', best.value)
     print('Best params:', best.params)
     print('Best pkl:', best.user_attrs.get('best_pkl_path'))
+    print('Best model (.pt):', best_model)
     print('Saved summary to:', result_path)
     return result
 
@@ -200,6 +214,10 @@ def run_final_training(rgb_root, hyperparams, output_dir, epoch, gt_file, metric
     if not os.path.exists(best_pkl):
         raise FileNotFoundError(f'missing final best.pkl at {best_pkl}')
 
+    best_model = summary.get('best_model_path') or str(output_dir / 'save_model' / 'best.pt')
+    if not os.path.exists(best_model):
+        raise FileNotFoundError(f'missing final best.pt at {best_model}')
+
     metrics = evaluate_pkl(best_pkl, gt_file=gt_file, verbose=True)
     metrics_path = output_dir / 'eval_metrics.json'
     with open(metrics_path, 'w', encoding='utf-8') as f:
@@ -210,7 +228,7 @@ def run_final_training(rgb_root, hyperparams, output_dir, epoch, gt_file, metric
         'epochs': epoch,
         'output_dir': str(output_dir),
         'best_pkl_path': metrics['pkl_path'],
-        'best_model_path': summary.get('best_model_path'),
+        'best_model_path': best_model,
         'training_best_val_map': summary.get('best_val_map'),
         'eval_metrics': metrics,
     }
@@ -226,6 +244,12 @@ def run_final_training(rgb_root, hyperparams, output_dir, epoch, gt_file, metric
 
 def main():
     args = parse_args()
+    if not os.path.exists(args.gt_file):
+        # evaluate_pkl runs in-process, so a relative gt_file resolves against the
+        # launch directory; fall back to the script directory (where train.py runs)
+        candidate = Path(__file__).resolve().parent / args.gt_file
+        if candidate.exists():
+            args.gt_file = str(candidate)
     output_root = Path(args.output_root).resolve()
     output_root.mkdir(parents=True, exist_ok=True)
 
@@ -271,12 +295,17 @@ def main():
         if os.path.exists(final_pkl):
             shutil.copy2(final_pkl, output_root / 'final_best.pkl')
 
+        final_model = final_result['best_model_path']
+        if final_model and os.path.exists(final_model):
+            shutil.copy2(final_model, output_root / 'final_best.pt')
+
         best_result['final_run'] = final_result
         result_path = output_root / 'best_trial.json'
         with open(result_path, 'w', encoding='utf-8') as f:
             json.dump(best_result, f, indent=2)
         print('Updated:', result_path)
         print('Copied final best pkl to:', output_root / 'final_best.pkl')
+        print('Copied final best model to:', output_root / 'final_best.pt')
 
 
 if __name__ == '__main__':
