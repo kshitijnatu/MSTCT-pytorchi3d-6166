@@ -59,23 +59,29 @@ def build_train_command(trial_dir, hyperparams, rgb_root, epoch):
         '-lr', str(hyperparams['lr']),
         '-batch_size', str(hyperparams['batch_size']),
         '-num_clips', str(hyperparams['num_clips']),
-        '-skip', str(hyperparams['skip']),
+        '-skip', str(hyperparams.get('skip', 0)),
         '-alpha_l', str(hyperparams['alpha_l']),
         '-beta_l', str(hyperparams['beta_l']),
-        '-unisize', str(hyperparams['unisize']),
+        '-unisize', str(hyperparams.get('unisize', 'True')),
     ]
+    # optional recipe settings; older best_trial.json files may not have them,
+    # in which case train.py's defaults apply
+    for key in ('weight_decay',):
+        if key in hyperparams:
+            cmd += ['-' + key, str(hyperparams[key])]
     return cmd
 
 
 def sample_hyperparameters(trial):
+    # 'skip' (unused by the data loader) and 'unisize' (padding is masked out, so it
+    # only affects speed) are not searched; build_train_command uses fixed values.
     return {
         'lr': trial.suggest_float('lr', 1e-5, 5e-4, log=True),
         'batch_size': trial.suggest_categorical('batch_size', [16, 32]),
         'num_clips': trial.suggest_categorical('num_clips', [128, 256]),
-        'skip': trial.suggest_categorical('skip', [0, 1]),
         'alpha_l': trial.suggest_float('alpha_l', 0.5, 1.5),
         'beta_l': trial.suggest_float('beta_l', 0.01, 0.15),
-        'unisize': trial.suggest_categorical('unisize', ['True', 'False']),
+        'weight_decay': trial.suggest_float('weight_decay', 1e-3, 1e-1, log=True),
     }
 
 

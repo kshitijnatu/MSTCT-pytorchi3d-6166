@@ -1,6 +1,7 @@
-from timm.models.layers import DropPath, to_2tuple, trunc_normal_
 import math
+import torch
 import torch.nn as nn
+from torch.nn.init import trunc_normal_
 
 class Local_Relational_Block(nn.Module):
 
@@ -31,8 +32,11 @@ class Local_Relational_Block(nn.Module):
             if m.bias is not None:
                 m.bias.data.zero_()
 
-    def forward(self, x):
+    def forward(self, x, mask=None):
         x = self.linear1(x)
+        if mask is not None:
+            # zero padded frames so the k=3 temporal conv cannot read them
+            x = x * mask.unsqueeze(-1)
         x = x.transpose(1, 2)
         x = self.TC(x)
         x = x.transpose(1, 2)
@@ -73,13 +77,16 @@ class Global_Relational_Block(nn.Module):
             if m.bias is not None:
                 m.bias.data.zero_()
 
-    def forward(self, x):
+    def forward(self, x, mask=None):
         B, N, C = x.shape
         q = self.q(x).reshape(B, N, self.num_heads, C // self.num_heads).permute(0, 2, 1, 3)
         kv = self.kv(x).reshape(B, -1, 2, self.num_heads, C // self.num_heads).permute(2, 0, 3, 1, 4)
         k, v = kv[0], kv[1]
 
         attn = (q @ k.transpose(-2, -1)) * self.scale
+        if mask is not None:
+            # padded frames must not be attended to (every video has >= 1 real frame)
+            attn = attn.masked_fill(mask[:, None, None, :] == 0, torch.finfo(attn.dtype).min)
         attn = attn.softmax(dim=-1)
 
         x = (attn @ v).transpose(1, 2).reshape(B, N, C)
@@ -120,9 +127,9 @@ class GLRBlock(nn.Module):
             if m.bias is not None:
                 m.bias.data.zero_()
 
-    def forward(self, x):
-        x = x + self.Global_Relational_Block(self.norm1(x))
-        x = x + self.Local_Relational_Block(self.norm2(x))
+    def forward(self, x, mask=None):
+        x = x + self.Global_Relational_Block(self.norm1(x), mask)
+        x = x + self.Local_Relational_Block(self.norm2(x), mask)
         return x
 
 
@@ -219,38 +226,27 @@ class TemporalEncoder(nn.Module):
     def freeze_init_emb(self):
         self.Temporal_Merging_Block1.requires_grad = False
 
-    def forward(self, x):
-        outs = []
-        # stage 1
-        x = self.Temporal_Merging_Block1(x)
-        for i, blk in enumerate(self.block1):
-            x = blk(x)
-        x = self.norm1(x)
-        x = x.permute(0, 2, 1).contiguous()
-        outs.append(x)
+    def forward(self, x, mask=None):
+        """
+        x:    (B, D_0, T) input features
+        mask: (B, T), 1 for real frames and 0 for padding (default: all real)
+        Returns the per-stage features [(B, D_i, T_i)] and their masks [(B, T_i)].
+        Padded frames never influence the outputs at real frames.
+        """
+        if mask is None:
+            mask = x.new_ones(x.size(0), x.size(2))
+        outs, masks = [], []
+        for i in range(1, 5):
+            merge = getattr(self, 'Temporal_Merging_Block%d' % i)
+            # zero padded frames so the strided conv sees the same zeros as its own padding
+            x = merge(x * mask.unsqueeze(1))
+            # output step t is centred on input step stride * t
+            mask = mask[:, ::merge.proj.stride[0]]
+            for blk in getattr(self, 'block%d' % i):
+                x = blk(x, mask)
+            x = getattr(self, 'norm%d' % i)(x)
+            x = x.permute(0, 2, 1).contiguous()
+            outs.append(x)
+            masks.append(mask)
 
-        # stage 2
-        x = self.Temporal_Merging_Block2(x)
-        for i, blk in enumerate(self.block2):
-            x = blk(x)
-        x = self.norm2(x)
-        x = x.permute(0, 2, 1).contiguous()
-        outs.append(x)
-
-        # stage 3
-        x = self.Temporal_Merging_Block3(x)
-        for i, blk in enumerate(self.block3):
-            x = blk(x)
-        x = self.norm3(x)
-        x = x.permute(0, 2, 1).contiguous()
-        outs.append(x)
-
-        # stage 4
-        x = self.Temporal_Merging_Block4(x)
-        for i, blk in enumerate(self.block4):
-            x = blk(x)
-        x = self.norm4(x)
-        x = x.permute(0, 2, 1).contiguous()
-        outs.append(x)
-
-        return outs
+        return outs, masks

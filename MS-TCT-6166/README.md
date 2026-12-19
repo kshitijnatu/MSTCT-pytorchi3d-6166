@@ -16,7 +16,6 @@ Like the previous works (e.g. TGM, PDAN), MS-TCT is built on top of the pre-trai
 Please satisfy the following dependencies to train MS-TCT correctly: 
 - pytorch 1.9
 - python 3.8 
-- timm 0.4.12
 - pickle5
 - scikit-learn
 - numpy
@@ -25,6 +24,38 @@ Please satisfy the following dependencies to train MS-TCT correctly:
 1. Change the _rgb_root_ to the extracted feature path in the _train.py_. 
 2. Use `./run_MSTCT_Charades.sh` for training on Charades-RGB. The best logits will be saved automatically in _./save_logit_.
 3. Use `python Evaluation.py -pkl_path /best_logit_path/` to evaluate the model with the per-frame mAP and the action-conditional metrics.
+
+## Accuracy improvements over the original MS-TCT code
+
+Bug fixes (always on):
+
+- **Heat-map loss no longer mixes samples.** `focal_loss` iterated over the batch and broadcast each video's
+  heat-map prediction against the targets of *every* video in the batch. Each video is now scored against its own target.
+- **Padding is masked.** Videos (~90 I3D steps on average) are padded to `-num_clips` (256). Padded steps used to
+  receive attention and count in the losses. They are now excluded from attention, the temporal convolutions, the
+  multi-scale upsampling and both losses, so predictions for real frames do not depend on how much padding a batch has.
+- **Test videos are evaluated whole.** They used to be truncated to `-num_clips`, while `Evaluation.py` builds labels over
+  the full duration, so long videos were scored against misaligned labels (relevant e.g. for `-num_clips 128`).
+
+Training recipe (new defaults, each can be switched off):
+
+| Flag | Default | Original MS-TCT |
+|---|---|---|
+| `-optimizer` | `adamw` | `adam` |
+| `-weight_decay` | `0.05` (not on biases / LayerNorm) | `0` |
+| `-scheduler` | `cosine` (per-step, with warmup) | `plateau` (halve LR on stalled val loss) |
+| `-warmup_epochs` | `5` | `0` |
+| `-ema_decay` | `0.999` (EMA weights are evaluated and saved) | `0` (off) |
+| `-grad_clip` | `1.0` | `0` (off) |
+
+To train with the original recipe (the bug fixes still apply):
+
+```bash
+python train.py ... -optimizer adam -weight_decay 0 -scheduler plateau -warmup_epochs 0 -ema_decay 0 -grad_clip 0
+```
+
+Other changes: training falls back to CPU when no GPU is present, `-flow_root` and `-load_model` now take effect,
+dataset start-up reads only the feature lengths, and the `timm` dependency was removed (it fails to import on current PyTorch).
 
 ## Hyperparameter Tuning
 Use Optuna to search for training settings that produce the best `best.pkl` logits:

@@ -1,8 +1,7 @@
 import time
 import argparse
-import csv
 import json
-from torch.autograd import Variable # type: ignore
+import math
 import pickle
 import torch # type: ignore
 import torch.nn as nn # type: ignore
@@ -35,6 +34,17 @@ parser.add_argument('-unisize', type=str, default='False')
 parser.add_argument('-alpha_l', type=float, default='1.0')
 parser.add_argument('-beta_l', type=float, default='1.0')
 parser.add_argument('-output_dir', type=str, default='.', help='Directory for save_logit, save_model, and training_summary.json')
+# Training recipe. Original MS-TCT recipe:
+#   -optimizer adam -weight_decay 0 -scheduler plateau -warmup_epochs 0 -ema_decay 0 -grad_clip 0
+parser.add_argument('-optimizer', type=str, default='adamw', choices=['adamw', 'adam'])
+parser.add_argument('-weight_decay', type=float, default=0.05, help='not applied to biases and norm layers')
+parser.add_argument('-scheduler', type=str, default='cosine', choices=['cosine', 'plateau'],
+                    help='cosine: per-step warmup + cosine decay; plateau: halve LR when val loss stalls')
+parser.add_argument('-warmup_epochs', type=int, default=5, help='linear LR warmup (cosine scheduler only)')
+parser.add_argument('-ema_decay', type=float, default=0.999,
+                    help='EMA of weights used for evaluation and saving; 0 disables')
+parser.add_argument('-grad_clip', type=float, default=1.0, help='max gradient norm; 0 disables')
+parser.add_argument('-num_workers', type=int, default=8, help='train dataloader workers')
 args = parser.parse_args()
 
 output_dir = os.path.abspath(args.output_dir)
@@ -53,12 +63,16 @@ torch.backends.cudnn.deterministic = True
 torch.backends.cudnn.benchmark = False
 print('Random_SEED:', SEED)
 
+device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+print('device:', device)
+
 
 batch_size = int(args.batch_size)
 
 
 if args.dataset == 'charades':
     from charades_dataloader import Charades as Dataset
+    from charades_dataloader import mt_collate_fn
 
     if str(args.unisize) == "True":
         print("uni-size padd all T to",args.num_clips)
@@ -71,7 +85,7 @@ if args.dataset == 'charades':
     train_split = './data/charades.json'
     test_split = train_split
     rgb_root =  args.rgb_root if args.rgb_root != 'no_root' else '/rgb_feat_rgb' 
-    flow_root = '/flow_feat_path/' # optional
+    flow_root = args.flow_root if args.flow_root != 'no_root' else '/flow_feat_path/' # optional
     # rgb_of=[rgb_root,flow_root]
     classes = 157
 
@@ -80,19 +94,22 @@ def load_data(train_split, val_split, root):
     # Load Data
     print('load data', root)
 
+    pin_memory = device.type == 'cuda'
     if len(train_split) > 0:
         dataset = Dataset(train_split, 'training', root, batch_size, classes, int(args.num_clips), int(args.skip))
-        dataloader = torch.utils.data.DataLoader(dataset, batch_size=batch_size, shuffle=True, num_workers=8,
-                                                 pin_memory=True, collate_fn=collate_fn)
+        dataloader = torch.utils.data.DataLoader(dataset, batch_size=batch_size, shuffle=True,
+                                                 num_workers=args.num_workers, pin_memory=pin_memory,
+                                                 collate_fn=collate_fn, persistent_workers=args.num_workers > 0)
         dataloader.root = root
     else:
 
         dataset = None
         dataloader = None
 
+    # Test videos are evaluated whole, one at a time (no padding, no truncation).
     val_dataset = Dataset(val_split, 'testing', root, batch_size, classes, int(args.num_clips), int(args.skip))
-    val_dataloader = torch.utils.data.DataLoader(val_dataset, batch_size=1, shuffle=True, num_workers=2,
-                                                 pin_memory=True, collate_fn=collate_fn)
+    val_dataloader = torch.utils.data.DataLoader(val_dataset, batch_size=1, shuffle=False, num_workers=2,
+                                                 pin_memory=pin_memory, collate_fn=mt_collate_fn)
     val_dataloader.root = root
     dataloaders = {'train': dataloader, 'val': val_dataloader}
     datasets = {'train': dataset, 'val': val_dataset}
@@ -100,7 +117,7 @@ def load_data(train_split, val_split, root):
     return dataloaders, datasets
 
 
-def run(models, criterion, num_epochs=50):
+def run(model, dataloaders, optimizer, sched, ema, num_epochs=50):
     since = time.time()
     best_val_map = 0.
     best_epoch = -1
@@ -110,29 +127,32 @@ def run(models, criterion, num_epochs=50):
         since1 = time.time()
         print('Epoch {}/{}'.format(epoch, num_epochs - 1))
         print('-' * 10)
-        for model, gpu, dataloader, optimizer, sched, model_file in models:
-            _, _ = train_step(model, gpu, optimizer, dataloader['train'], epoch)
-            prob_val, val_loss, val_map = val_step(model, gpu, dataloader['val'], epoch)
+        _, _ = train_step(model, optimizer, sched, ema, dataloaders['train'], epoch)
+        # evaluate (and save) the weight average when EMA is enabled
+        eval_net = ema.module if ema is not None else model
+        prob_val, val_loss, val_map = val_step(eval_net, dataloaders['val'], epoch)
+        if args.scheduler == 'plateau':
             sched.step(val_loss)
-            # Time
-            print("epoch", epoch, "Total_Time",time.time()-since, "Epoch_time",time.time()-since1)
-            
-            if best_val_map < val_map:
-                best_val_map = val_map
-                best_epoch = epoch
-                print("epoch", epoch, "Best Val Map Update", best_val_map)
-                epoch_pkl_path = os.path.join(logit_dir, str(epoch) + '.pkl')
-                epoch_model_path = os.path.join(model_dir, str(epoch) + '.pt')
-                best_pkl_path = os.path.join(logit_dir, 'best.pkl')
-                best_model_path = os.path.join(model_dir, 'best.pt')
-                pickle.dump(prob_val, open(epoch_pkl_path, 'wb'), pickle.HIGHEST_PROTOCOL)
-                pickle.dump(prob_val, open(best_pkl_path, 'wb'), pickle.HIGHEST_PROTOCOL)
-                print("logit_saved at:", epoch_pkl_path)
-                print("best_logit_saved at:", best_pkl_path)
-                torch.save(model.state_dict(), epoch_model_path)
-                torch.save(model.state_dict(), best_model_path)
-                print("model_saved at:", epoch_model_path)
-                print("best_model_saved at:", best_model_path)
+        # Time
+        print("epoch", epoch, "Total_Time",time.time()-since, "Epoch_time",time.time()-since1,
+              "lr", optimizer.param_groups[0]['lr'])
+
+        if best_val_map < val_map:
+            best_val_map = float(val_map)
+            best_epoch = epoch
+            print("epoch", epoch, "Best Val Map Update", best_val_map)
+            epoch_pkl_path = os.path.join(logit_dir, str(epoch) + '.pkl')
+            epoch_model_path = os.path.join(model_dir, str(epoch) + '.pt')
+            best_pkl_path = os.path.join(logit_dir, 'best.pkl')
+            best_model_path = os.path.join(model_dir, 'best.pt')
+            pickle.dump(prob_val, open(epoch_pkl_path, 'wb'), pickle.HIGHEST_PROTOCOL)
+            pickle.dump(prob_val, open(best_pkl_path, 'wb'), pickle.HIGHEST_PROTOCOL)
+            print("logit_saved at:", epoch_pkl_path)
+            print("best_logit_saved at:", best_pkl_path)
+            torch.save(eval_net.state_dict(), epoch_model_path)
+            torch.save(eval_net.state_dict(), best_model_path)
+            print("model_saved at:", epoch_model_path)
+            print("best_model_saved at:", best_model_path)
 
     summary = {
         'best_val_map': float(best_val_map),
@@ -148,6 +168,12 @@ def run(models, criterion, num_epochs=50):
             'alpha_l': args.alpha_l,
             'beta_l': args.beta_l,
             'unisize': str(args.unisize),
+            'optimizer': args.optimizer,
+            'weight_decay': args.weight_decay,
+            'scheduler': args.scheduler,
+            'warmup_epochs': args.warmup_epochs,
+            'ema_decay': args.ema_decay,
+            'grad_clip': args.grad_clip,
         },
     }
     summary_path = os.path.join(output_dir, 'training_summary.json')
@@ -157,62 +183,48 @@ def run(models, criterion, num_epochs=50):
     return summary
 
 
-def eval_model(model, dataloader, baseline=False):
-    results = {}
-    for data in dataloader:
-        other = data[3]
-        outputs, loss, probs, _ = run_network(model, data, 0, baseline=baseline)
-        fps = outputs.size()[1] / other[1][0]
-
-        results[other[0][0]] = (outputs.data.cpu().numpy()[0], probs.data.cpu().numpy()[0], data[2].numpy()[0], fps)
-    return results
-
-
-def run_network(model, data, gpu, epoch=0, baseline=False):
-    # 
+def run_network(model, data, epoch=0):
     inputs, mask, labels, other, hm = data
-    # wrap them in Variable 
-    inputs = Variable(inputs.cuda(gpu))
-    mask = Variable(mask.cuda(gpu))
-    labels = Variable(labels.cuda(gpu))
-    hm = Variable(hm.cuda(gpu))
+    inputs = inputs.to(device, non_blocking=True).squeeze(3).squeeze(3)
+    mask = mask.to(device, non_blocking=True)
+    labels = labels.to(device, non_blocking=True)
+    hm = hm.to(device, non_blocking=True)
 
-    inputs = inputs.squeeze(3).squeeze(3)
-
-    outputs_final,out_hm = model(inputs)
+    outputs_final, out_hm = model(inputs, mask)
 
     # Logit
-    probs_f = F.sigmoid(outputs_final) * mask.unsqueeze(2)
+    probs_f = torch.sigmoid(outputs_final) * mask.unsqueeze(2)
 
-    # Loss
-    loss_h = focal_loss(out_hm, hm)
-    loss_f = F.binary_cross_entropy_with_logits(outputs_final, labels, size_average=False)
-    loss_f = torch.sum(loss_f) / torch.sum(mask)
+    # Loss: averaged over real frames only, padded frames are ignored
+    loss_h = focal_loss(out_hm, hm, mask)
+    loss_f = F.binary_cross_entropy_with_logits(outputs_final, labels, reduction='none')
+    loss_f = torch.sum(loss_f * mask.unsqueeze(2)) / torch.sum(mask)
     loss = args.alpha_l * loss_f + args.beta_l * loss_h
 
-    corr = torch.sum(mask)
-    tot = torch.sum(mask)
-
-    return outputs_final, loss, probs_f, corr / tot
+    return outputs_final, loss, probs_f
 
 
-def train_step(model, gpu, optimizer, dataloader, epoch):
+def train_step(model, optimizer, sched, ema, dataloader, epoch):
     model.train(True)
     tot_loss = 0.0
-    error = 0.0
     num_iter = 0.
     apm = APMeter()
     for data in dataloader:
-        optimizer.zero_grad()
+        optimizer.zero_grad(set_to_none=True)
         num_iter += 1
 
-        outputs, loss, probs, err = run_network(model, data, gpu, epoch)
-        apm.add(probs.data.cpu().numpy()[0], data[2].numpy()[0])
-        error += err.data
-        tot_loss += loss.data
+        outputs, loss, probs = run_network(model, data, epoch)
+        apm.add(probs.detach().cpu().numpy()[0], data[2].numpy()[0])
+        tot_loss += loss.item()
 
         loss.backward()
+        if args.grad_clip > 0:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
         optimizer.step()
+        if args.scheduler == 'cosine':
+            sched.step()
+        if ema is not None:
+            ema.update(model)
 
     train_map = 100 * apm.value().mean()
     print('epoch',epoch,'train-map:', train_map)
@@ -223,12 +235,12 @@ def train_step(model, gpu, optimizer, dataloader, epoch):
     return train_map, epoch_loss
 
 
-def val_step(model, gpu, dataloader, epoch):
+@torch.no_grad()
+def val_step(model, dataloader, epoch):
     model.train(False)
     apm = APMeter()
     sampled_apm= APMeter()
     tot_loss = 0.0
-    error = 0.0
     num_iter = 0.
     full_probs = {}
 
@@ -237,17 +249,18 @@ def val_step(model, gpu, dataloader, epoch):
         num_iter += 1
         other = data[3]
 
-        outputs, loss, probs, err = run_network(model, data, gpu, epoch)
+        outputs, loss, probs = run_network(model, data, epoch)
+        probs_np = probs.cpu().numpy()[0]
         if sum(data[1].numpy()[0])>25:
-            p1,l1=sampled_25(probs.data.cpu().numpy()[0],data[2].numpy()[0],data[1].numpy()[0])
+            p1,l1=sampled_25(probs_np,data[2].numpy()[0],data[1].numpy()[0])
             sampled_apm.add(p1,l1)
 
-        apm.add(probs.data.cpu().numpy()[0], data[2].numpy()[0])
+        apm.add(probs_np, data[2].numpy()[0])
 
-        error += err.data
-        tot_loss += loss.data
-        
-        probs_1 = mask_probs(probs.data.cpu().numpy()[0],data[1].numpy()[0]).squeeze()
+        tot_loss += loss.item()
+
+        # keep the class axis even for single-step videos
+        probs_1 = mask_probs(probs_np,data[1].numpy()[0])
 
         full_probs[other[0][0]] = probs_1.T
 
@@ -299,12 +312,42 @@ if __name__ == '__main__':
             final_embedding_dim = 512
             
             rgb_model = MSTCT(inter_channels, num_block, head, mlp_ratio, in_feat_dim, final_embedding_dim, num_classes)
-            print("loaded",args.load_model)
+            if args.load_model not in ('', 'False'):
+                rgb_model.load_state_dict(torch.load(args.load_model, map_location='cpu'))
+                print("loaded",args.load_model)
 
-        rgb_model.cuda()
+        rgb_model.to(device)
 
-        criterion = nn.NLLLoss(reduce=False)
         lr = float(args.lr)
-        optimizer = optim.Adam(rgb_model.parameters(), lr=lr)
-        lr_sched = optim.lr_scheduler.ReduceLROnPlateau(optimizer, factor=0.5, patience=8)
-        run([(rgb_model, 0, dataloaders, optimizer, lr_sched, args.comp_info)], criterion, num_epochs=int(args.epoch))
+        num_epochs = int(args.epoch)
+
+        # no weight decay on biases and LayerNorm parameters
+        decay, no_decay = [], []
+        for p in rgb_model.parameters():
+            if p.requires_grad:
+                (no_decay if p.ndim <= 1 else decay).append(p)
+        param_groups = [{'params': decay, 'weight_decay': args.weight_decay},
+                        {'params': no_decay, 'weight_decay': 0.0}]
+        if args.optimizer == 'adamw':
+            optimizer = optim.AdamW(param_groups, lr=lr)
+        else:
+            optimizer = optim.Adam(param_groups, lr=lr)
+
+        if args.scheduler == 'plateau':
+            lr_sched = optim.lr_scheduler.ReduceLROnPlateau(optimizer, factor=0.5, patience=8)
+        else:
+            steps_per_epoch = len(dataloaders['train'])
+            total_steps = max(1, steps_per_epoch * num_epochs)
+            warmup_steps = min(steps_per_epoch * args.warmup_epochs, total_steps)
+
+            def lr_lambda(step):
+                if step < warmup_steps:
+                    return (step + 1) / warmup_steps
+                progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)
+                return 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress)))
+
+            lr_sched = optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+
+        ema = ModelEMA(rgb_model, args.ema_decay) if args.ema_decay > 0 else None
+
+        run(rgb_model, dataloaders, optimizer, lr_sched, ema, num_epochs=num_epochs)
