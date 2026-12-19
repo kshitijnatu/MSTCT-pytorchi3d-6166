@@ -14,8 +14,11 @@ class Classification_Module(nn.Module):
 
         self.dropout = nn.Dropout()
 
-    def forward(self, concat_feature, concat_feature_hm):
+    def forward(self, concat_feature, concat_feature_hm, mask=None):
         # Heat-map Branch
+        if mask is not None:
+            # zero padded frames so the k=3 conv cannot read them
+            concat_feature_hm = concat_feature_hm * mask.unsqueeze(1)
         x_hm = self.hm(concat_feature_hm)
 
         # Classification Branch

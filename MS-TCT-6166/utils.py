@@ -1,3 +1,4 @@
+import copy
 import torch._utils
 import torch
 import torch.nn.functional as F
@@ -176,31 +177,61 @@ def mask_probs(probs, mask):
     return p1_ 
 
 
-def focal_loss(preds, targets):
-  ''' 
-  Action focal loss.
+def focal_loss(pred, targets, mask=None):
   '''
-  targets=targets.transpose(1,2)
+  Action focal loss for the heat-map branch (CenterNet-style).
+
+  pred:    (B, C, T) heat-map logits
+  targets: (B, T, C) ground-truth Gaussian heat-maps (peaks are exactly 1)
+  mask:    (B, T) 1 for real frames, 0 for padding (optional)
+
+  Each sample is compared with its own target only. (The previous version looped
+  over `preds` as if it were a list of outputs, which iterated over the batch and
+  broadcast every sample's prediction against every sample's target.)
+  '''
+  targets = targets.transpose(1, 2)
   pos_inds = targets.eq(1).float()
   neg_inds = targets.lt(1).float()
+  if mask is not None:
+    valid = mask.unsqueeze(1)
+    pos_inds = pos_inds * valid
+    neg_inds = neg_inds * valid
 
   neg_weights = torch.pow(1 - targets, 4)
 
-  loss = 0
-  for pred in preds:
-    pred = torch.clamp(torch.sigmoid(pred), min=1e-4, max=1 - 1e-4)
-    pos_loss = torch.log(pred) * torch.pow(1 - pred, 2) * pos_inds
-    neg_loss = torch.log(1 - pred) * torch.pow(pred, 2) * neg_weights * neg_inds
+  pred = torch.clamp(torch.sigmoid(pred), min=1e-4, max=1 - 1e-4)
+  pos_loss = (torch.log(pred) * torch.pow(1 - pred, 2) * pos_inds).sum()
+  neg_loss = (torch.log(1 - pred) * torch.pow(pred, 2) * neg_weights * neg_inds).sum()
 
-    num_pos = pos_inds.float().sum()
-    pos_loss = pos_loss.sum()
-    neg_loss = neg_loss.sum()
+  num_pos = pos_inds.sum()
+  if num_pos == 0:
+    return -neg_loss
+  return -(pos_loss + neg_loss) / num_pos
 
-    if num_pos == 0:
-      loss = loss - neg_loss
-    else:
-      loss = loss - (pos_loss + neg_loss) / num_pos
-  return loss / len(preds)
+
+class ModelEMA:
+  '''
+  Exponential moving average of model weights. The averaged copy is smoother than
+  the raw weights and is the one evaluated and saved during training.
+  '''
+  def __init__(self, model, decay=0.999):
+    self.module = copy.deepcopy(model).eval()
+    self.decay = decay
+    self.updates = 0
+    for p in self.module.parameters():
+      p.requires_grad_(False)
+
+  @torch.no_grad()
+  def update(self, model):
+    self.updates += 1
+    # ramp the decay up so early averages are not dominated by the random init
+    d = min(self.decay, (1 + self.updates) / (10 + self.updates))
+    model_state = model.state_dict()
+    for k, v in self.module.state_dict().items():
+      if v.dtype.is_floating_point:
+        v.mul_(d).add_(model_state[k].detach(), alpha=1 - d)
+      else:
+        v.copy_(model_state[k])
 
 
 def gaussian1D(ss, sigma=1):

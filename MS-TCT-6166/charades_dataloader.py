@@ -28,8 +28,8 @@ def make_dataset(split_file, split, root, num_classes=157):
         if len(data[vid]['actions']) < 1:
             continue
 
-        fts = np.load(os.path.join(root, vid + '.npy'))
-        num_feat = fts.shape[0]
+        # only the length is needed here: memory-map instead of reading the whole file
+        num_feat = np.load(os.path.join(root, vid + '.npy'), mmap_mode='r').shape[0]
         label = np.zeros((num_feat, num_classes), np.float32)
         #
         hmap = np.zeros((num_feat, num_classes), np.float32)
@@ -91,12 +91,12 @@ class Charades(data_utl.Dataset):
         # center_loc = np.transpose(center_loc, axes=[1, 0])
         num_clips = self.num_clips
 
-        if self.split in ["training", "testing"]:
+        # Training uses random crops of num_clips steps. Test videos are kept whole:
+        # Evaluation.py builds the ground truth over the full video duration, so
+        # truncated predictions would be compared with misaligned labels.
+        if self.split == "training":
             if len(features) > num_clips and num_clips > 0:
-                if self.split == "testing":
-                    random_index = 0
-                else:
-                    random_index = random.choice(range(0, len(features) - num_clips))
+                random_index = random.choice(range(0, len(features) - num_clips))
                 features = features[random_index: random_index + num_clips: 1]
                 labels = labels[random_index: random_index + num_clips: 1]
                 hmap = hmap[random_index: random_index + num_clips: 1]

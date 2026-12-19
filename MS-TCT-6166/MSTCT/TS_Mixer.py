@@ -15,15 +15,21 @@ class linear_layer(nn.Module):
         return x
 
 
-def resize(input,
-           size=None,
-           scale_factor=None,
-           mode='nearest',
-           align_corners=None):
+def upsample(x, mask, factor, size):
+    """
+    Linearly upsample x (B, C, T') by an integer `factor` and crop to `size` steps.
 
-    if isinstance(size, torch.Size):
-        size = tuple(int(x) for x in size)
-    return F.interpolate(input, size, scale_factor, mode, align_corners)
+    Padded steps are first filled with the last real step and a fixed scale factor
+    is used, so the upsampled real steps are identical whether or not the batch is
+    padded (a size-based resize would shift the sampling grid with the padding).
+    For T a multiple of the factor this equals the original size-based resize.
+    """
+    lengths = mask.sum(1).long().clamp(min=1)
+    idx = torch.arange(x.size(2), device=x.device).unsqueeze(0)
+    idx = torch.minimum(idx, (lengths - 1).unsqueeze(1))
+    x = x.gather(2, idx.unsqueeze(1).expand(-1, x.size(1), -1))
+    x = F.interpolate(x, scale_factor=factor, mode='linear', align_corners=False)
+    return x[:, :, :size]
 
 
 class Temporal_Mixer(nn.Module):
@@ -41,18 +47,20 @@ class Temporal_Mixer(nn.Module):
         self.linear3 = nn.Conv1d(embedding_dim, embedding_dim, kernel_size=1)
         self.linear4 = nn.Conv1d(embedding_dim, embedding_dim, kernel_size=1)
 
-    def forward(self, x):
+    def forward(self, x, masks):
         f1, f2, f3, f4 = x
+        _, m2, m3, m4 = masks
+        T = f1.size(2)
 
-        # Temporal Scale Mixer Module
+        # Temporal Scale Mixer Module (stages 2-4 have temporal stride 2, 4, 8)
         _f4 = self.linear_f4(f4).permute(0,2,1)
-        _f4 = resize(_f4, size=f1.size()[2:],mode='linear',align_corners=False)
+        _f4 = upsample(_f4, m4, 8, T)
 
         _f3 = self.linear_f3(f3).permute(0,2,1)
-        _f3 = resize(_f3, size=f1.size()[2:],mode='linear',align_corners=False)
+        _f3 = upsample(_f3, m3, 4, T)
 
         _f2 = self.linear_f2(f2).permute(0,2,1)
-        _f2 = resize(_f2, size=f1.size()[2:],mode='linear',align_corners=False)
+        _f2 = upsample(_f2, m2, 2, T)
 
         _f1 = self.linear_f1(f1).permute(0,2,1)
 

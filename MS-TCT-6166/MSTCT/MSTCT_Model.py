@@ -20,17 +20,22 @@ class MSTCT(nn.Module):
 
         self.Classfication_Module=Classification_Module(num_classes=num_classes, embedding_dim=final_embedding_dim)
 
-    def forward(self, inputs):
+    def forward(self, inputs, mask=None):
+        """
+        inputs: (B, D_0, T) I3D features
+        mask:   (B, T), 1 for real frames and 0 for padding (default: all real).
+                Must be a prefix mask (real frames first), as the collate functions produce.
+        """
         inputs = self.dropout(inputs)
 
         # Temporal Encoder Module
-        x = self.TemporalEncoder(inputs)
+        x, masks = self.TemporalEncoder(inputs, mask)
 
         # Temporal Scale Mixer Module
-        concat_feature, concat_feature_hm = self.Temporal_Mixer(x)
+        concat_feature, concat_feature_hm = self.Temporal_Mixer(x, masks)
 
         # Classification Module
-        x, x_hm = self.Classfication_Module(concat_feature, concat_feature_hm)
+        x, x_hm = self.Classfication_Module(concat_feature, concat_feature_hm, masks[0])
 
         return x, x_hm # B, T, C
 
